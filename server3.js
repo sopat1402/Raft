@@ -95,7 +95,7 @@ async function handleRequest(operation,key,value){
                 },
                 body:JSON.stringify({
                     prevLogIndex:log.length-2,
-                    prevLogTerm:log.length-2>=0?log[log.length-2].term:0,
+                    prevLogTerm:log.length-2>=0?log[log.length-2].term:1,
                     operation:operation,
                     key:key,
                     value:value,
@@ -106,6 +106,54 @@ async function handleRequest(operation,key,value){
             const ack=await response.json();
             if (ack.success){
                 acks+=1;
+            }
+            else{
+                //handle divergence
+                var index=log.length-2;
+                var fixed=false;
+                while (!fixed && index>=0){
+                    const response=await fetch(server+"/change",{
+                        method:"POST",
+                        headers:{
+                            'Content-Type':'application/json'
+                        },
+                        body:JSON.stringify({
+                            prevLogIndex:index-1,
+                            prevLogTerm:index-1>=0?log[index-1].term:1,
+                            operation:log[index].operation,
+                            key:log[index].key,
+                            value:log[index].value,
+                            index:index,
+                            term:currentTerm,
+                        })
+                    })
+                    const success=await response.json();
+                    if (success.success){
+                        for (var i=index+1;i<log.length;i++){
+                            const response=await fetch(server+"/change",{
+                                method:"POST",
+                                headers:{
+                                    'Content-Type':'application/json'
+                                },
+                                body:JSON.stringify({
+                                    prevLogIndex:i-1,
+                                    prevLogTerm:i-1>=0?log[i-1].term:1,
+                                    operation:log[i].operation,
+                                    key:log[i].key,
+                                    value:log[i].value,
+                                    index:i,
+                                    term:currentTerm,
+                                })
+                            }) 
+                        }
+                        fixed=true;
+                    }else{
+                        index-=1;
+                    }
+                }
+                if (fixed){
+                    acks+=1;
+                }
             }
         }catch{}
     }
@@ -180,16 +228,30 @@ app.post("/change",async (req,res)=>{
         if (req.body.term>currentTerm){
             currentTerm=req.body.term;
             role="follower";
-        }
-        if(req.body.index>log.length){
-            //handle log has less length
             return res.json({success:false});
         }
+        /*if(req.body.index>log.length){
+            //handle log has less length
+            return res.json({success:false});
+        }*/
+        if (
+            log[req.body.index] &&
+            log[req.body.index].term !== req.body.term
+        ){
+            log.splice(req.body.index);
+        }
         if (req.body.prevLogIndex>=0){
-            if (log[req.body.prevLogIndex].term!==req.body.prevLogTerm){
-                //handle log divergence
-                return res.json({success:false});
+            if (req.body.prevLogIndex >= 0){
+                if (
+                    !log[req.body.prevLogIndex] ||
+                    log[req.body.prevLogIndex].term !== req.body.prevLogTerm
+                ){
+                    return res.json({success:false});
+                }
             }
+        }
+        if (log.length-1>req.body.index){
+            log.splice(req.body.index+1);
         }
         log[req.body.index]={term:req.body.term,operation:req.body.operation,key:req.body.key,value:req.body.value};
         return res.json({success:true});
@@ -277,19 +339,55 @@ app.post("/requestVote",(req,res)=>{
     return res.json({vote:true});
 })
 
-app.post("/heartbeat",(req,res)=>{
+app.get("/sync/:key",(req,res)=>{
+    if (role=="leader"){
+        var arr=[];
+        if (log.length===0){
+            return res.json({log:arr});
+        }
+        const start=Number(req.params.key);
+        for (var i=start+1;i<log.length;i++){
+            arr.push(log[i]);
+        }
+        return res.json({log:arr});
+    }
+})
+
+app.post("/heartbeat",async (req,res)=>{
     lastHeartbeat=Date.now();
     res.sendStatus(200);
     leaderAddress=req.body.leader;
     timeout=150+Math.random()*150;
-    currentTerm=req.body.currentTerm;
     role="follower";
     if (req.body.id!=leaderId){
         leaderId=req.body.id;
-        console.log(`${leaderId} is the new leader`);
+        console.log(`${leaderId} is the leader`);
+    }
+    if (req.body.currentTerm!=currentTerm){
+        currentTerm=req.body.currentTerm;
+        let url;
+        log.length>0?url=leaderAddress+"/sync"+log.length-1:url=leaderAddress+"/sync/-1";
+        const response=await fetch(url);
+        const data=await response.json();
+        for (const entry of data.log){
+            log.push(entry);
+        }
+        console.log(cache);
+        for (var i=lastApplied+1;i<log.length;i++){
+            const entry=log[i];
+            console.log(entry);
+            entry.operation=="set"?cache.set(entry.key,entry.value):cache.delete(entry.key);
+        }
+        console.log(cache);
+        commitIndex=log.length-1;
+        lastApplied=commitIndex;
     }
 })
 
+app.get("/cache",(req,res)=>{
+    res.json(Object.fromEntries(cache));
+})
+
 app.listen(3003,()=>{
-    console.log("Server running on port 3003");
+    console.log("Server 3 running on port 3003");
 })
