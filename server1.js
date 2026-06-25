@@ -1,4 +1,5 @@
 import express from "express";
+import fs from "fs";
 
 const app=express();
 app.use(express.json());
@@ -18,6 +19,47 @@ var timeout=150+Math.random()*150;
 const servers=["http://localhost:3002","http://localhost:3003"];
 var lastApplied=-1;
 var commitIndex=-1;
+
+function saveState(){
+    const path=myId+".json";
+    fs.writeFileSync(
+        path,
+        JSON.stringify({
+            currentTerm,
+            votedFor,
+            log
+        })
+    );
+}
+
+function loadState(){
+    const path=myId+".json";
+    if (!fs.existsSync(path)){
+        return;
+    }
+
+    const data = JSON.parse(
+        fs.readFileSync(path,"utf8")
+    );
+
+    currentTerm = data.currentTerm ?? 1;
+    votedFor = data.votedFor ?? null;
+    log = data.log ?? [];
+
+    cache.clear();
+
+    for (const entry of log){
+        if (entry.operation === "set"){
+            cache.set(entry.key, entry.value);
+        }
+        else{
+            cache.delete(entry.key);
+        }
+    }
+
+    commitIndex = log.length - 1;
+    lastApplied = commitIndex;
+}
 
 async function runForElection(){
     votedFor=myId;
@@ -84,6 +126,7 @@ async function forwardToLeader(operation,key,value){
 
 async function handleRequest(operation,key,value){
     log.push({term:currentTerm,operation:operation,key:key,value:value});
+    saveState();
     const majority=Math.floor((servers.length+1)/2+1);
     var acks=1;
     for (const server of servers){
@@ -254,6 +297,7 @@ app.post("/change",async (req,res)=>{
             log.splice(req.body.index+1);
         }
         log[req.body.index]={term:req.body.term,operation:req.body.operation,key:req.body.key,value:req.body.value};
+        saveState();
         return res.json({success:true});
     }
 })
@@ -361,17 +405,17 @@ app.post("/heartbeat",async (req,res)=>{
     role="follower";
     if (req.body.id!=leaderId){
         leaderId=req.body.id;
-        console.log(`${leaderId} is the leader`);
     }
     if (req.body.currentTerm!=currentTerm){
         currentTerm=req.body.currentTerm;
         let url;
-        log.length>0?url=leaderAddress+"/sync"+log.length-1:url=leaderAddress+"/sync/-1";
+        log.length>0?url=leaderAddress+"/sync"+(log.length-1):url=leaderAddress+"/sync/-1";
         const response=await fetch(url);
         const data=await response.json();
         for (const entry of data.log){
             log.push(entry);
         }
+        saveState();
         for (var i=lastApplied+1;i<log.length;i++){
             const entry=log[i];
             entry.operation=="set"?cache.set(entry.key,entry.value):cache.delete(entry.key);
@@ -384,6 +428,8 @@ app.post("/heartbeat",async (req,res)=>{
 app.get("/cache",(req,res)=>{
     res.json(Object.fromEntries(cache));
 })
+
+loadState();
 
 app.listen(3001,()=>{
     console.log("Server running on port 3001");
